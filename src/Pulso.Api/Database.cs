@@ -82,7 +82,7 @@ public static class Database
         for (int i = 23; i >= 0; i--)
         {
             var checkedAt = now.AddHours(-i);
-            var checkedAtStr = checkedAt.ToString("yyyy-MM-ddTHH:mm:ssZ");
+            var checkedAtStr = checkedAt.ToString("yyyy-MM-dd HH:mm:ss"); // mismo formato que los chequeos reales: se ordena como texto
 
             foreach (var serviceId in ServiceIds)
             {
@@ -179,17 +179,26 @@ public static class Database
         await using var connection = new SqliteConnection(_connectionString);
         await connection.OpenAsync(ct);
 
-        var rows = await connection.QueryAsync<dynamic>(
+        // Una barra por hora: la 0 es la más vieja y la 23, la hora actual
+        var rows = await connection.QueryAsync<(long HoursAgo, long Total, long Up)>(
             """
-            SELECT status_label
+            SELECT CAST((julianday('now') - julianday(checked_at_utc)) * 24 AS INTEGER) AS hours_ago,
+                   COUNT(*) AS total,
+                   SUM(status_label = 'UP') AS up
             FROM check_results
             WHERE service_id = @serviceId AND checked_at_utc >= datetime('now', '-24 hours')
-            ORDER BY checked_at_utc ASC
-            LIMIT 24;
+            GROUP BY hours_ago;
             """,
             new { serviceId });
 
-        return rows.Select(r => r.status_label == "UP" ? "ok" : r.status_label == "WARN" ? "warn" : "down").ToList();
+        var bars = Enumerable.Repeat("dimmed", 24).ToArray(); // sin datos en esa hora
+        foreach (var (hoursAgo, total, up) in rows)
+        {
+            if (hoursAgo is < 0 or > 23) continue;
+            bars[23 - hoursAgo] = up == total ? "ok" : up * 2 > total ? "warn" : "down";
+        }
+
+        return bars;
     }
 
     public static async Task<(int P50, int P95)> GetLatencyPercentilesAsync(CancellationToken ct = default)
@@ -206,7 +215,7 @@ public static class Database
             """);
 
         var list = latencies.ToList();
-        if (list.Count == 0) return (12, 45);
+        if (list.Count == 0) return (0, 0); // sin mediciones todavía
 
         list.Sort();
         var p50 = list[list.Count / 2];
