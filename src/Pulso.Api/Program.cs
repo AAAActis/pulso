@@ -27,21 +27,21 @@ builder.Services.AddHybridCache(options =>
 });
 
 // Redis L2 cache for HybridCache (optional - falls back to L1 only if unavailable)
-var redisConn = builder.Configuration.GetConnectionString("Redis");
+// docker-compose.prod.yml la pasa como Redis__Configuration
+var redisConn = builder.Configuration.GetConnectionString("Redis") ?? builder.Configuration["Redis:Configuration"];
 if (!string.IsNullOrWhiteSpace(redisConn))
 {
-    try
+    builder.Services.AddStackExchangeRedisCache(options =>
     {
-        builder.Services.AddStackExchangeRedisCache(options =>
-        {
-            options.Configuration = redisConn;
-            options.InstanceName = "Pulso";
-        });
-    }
-    catch
-    {
-        // Redis unavailable - HybridCache will use L1 only
-    }
+        // Si Redis no responde, el dashboard sigue con la memoria: que no espere los 5 s por defecto
+        var redis = StackExchange.Redis.ConfigurationOptions.Parse(redisConn);
+        redis.AbortOnConnectFail = false;
+        redis.ConnectTimeout = 500;
+        redis.AsyncTimeout = 500;
+        redis.BacklogPolicy = StackExchange.Redis.BacklogPolicy.FailFast;
+        options.ConfigurationOptions = redis;
+        options.InstanceName = "pulso:"; // prefijo que tiene permitido en el Redis compartido
+    });
 }
 
 builder.Services.AddHttpClient("monitor", client =>
@@ -63,18 +63,24 @@ builder.Services.AddHttpClient("monitor", client =>
 });
 
 builder.Services.AddSingleton<LabStateService>();
+builder.Services.AddSingleton<PulseReader>();
 builder.Services.AddHostedService<MonitorWorker>();
 
 // ─── Rate Limiting ───
-var globalRateLimit = builder.Environment.IsDevelopment() ? 10000 : 60;
+var globalRateLimit = builder.Environment.IsDevelopment() ? 10000 : builder.Configuration.GetValue("RateLimit:GlobalPermitLimit", 60);
+var labRateLimit = builder.Configuration.GetValue("RateLimit:LabPermitLimit", 5);
+
+// Detrás de Cloudflare la IP real viene en este header
+static string ClientIp(HttpContext ctx) =>
+    ctx.Request.Headers["CF-Connecting-IP"].FirstOrDefault()
+    ?? ctx.Connection.RemoteIpAddress?.ToString()
+    ?? "unknown";
+
 builder.Services.AddRateLimiter(options =>
 {
     options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(ctx =>
     {
-        var ip = ctx.Request.Headers["CF-Connecting-IP"].FirstOrDefault()
-                 ?? ctx.Connection.RemoteIpAddress?.ToString()
-                 ?? "unknown";
-        return RateLimitPartition.GetFixedWindowLimiter(ip, _ => new FixedWindowRateLimiterOptions
+        return RateLimitPartition.GetFixedWindowLimiter(ClientIp(ctx), _ => new FixedWindowRateLimiterOptions
         {
             PermitLimit = globalRateLimit,
             Window = TimeSpan.FromMinutes(1),
@@ -83,19 +89,20 @@ builder.Services.AddRateLimiter(options =>
         });
     });
 
-    options.AddFixedWindowLimiter("lab-simulate", limiterOptions =>
+    // Por IP: con un límite compartido, un visitante dejaba sin cupo a todos los demás
+    options.AddPolicy("lab-simulate", ctx => RateLimitPartition.GetFixedWindowLimiter(ClientIp(ctx), _ => new FixedWindowRateLimiterOptions
     {
-        limiterOptions.PermitLimit = 5;
-        limiterOptions.Window = TimeSpan.FromMinutes(1);
-        limiterOptions.QueueProcessingOrder = QueueProcessingOrder.OldestFirst;
-        limiterOptions.QueueLimit = 0;
-    });
+        PermitLimit = labRateLimit,
+        Window = TimeSpan.FromMinutes(1),
+        QueueLimit = 0
+    }));
 
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
 });
 
 // ─── CORS ───
-var allowedOrigin = "https://s-portfolio.bbasolutions.ar";
+var configuredOrigin = builder.Configuration["Cors:AllowedOrigin"];
+var allowedOrigin = string.IsNullOrWhiteSpace(configuredOrigin) ? "https://s-portfolio.bbasolutions.ar" : configuredOrigin;
 builder.Services.AddCors(options =>
 {
     options.AddPolicy("strict", policy =>
@@ -220,37 +227,10 @@ static string ComputeETag(object obj)
 }
 
 // ─── Endpoint /api/v1/summary ───
-app.MapGet("/api/v1/summary", async (HttpContext ctx, HybridCache cache, CancellationToken ct) =>
+app.MapGet("/api/v1/summary", async (HttpContext ctx, PulseReader reader, CancellationToken ct) =>
 {
     var etag = ctx.Request.Headers.IfNoneMatch.FirstOrDefault();
-
-    var summary = await cache.GetOrCreateAsync("summary", async _ =>
-    {
-        var uptime24h = 0.0;
-        var uptime7d = 0.0;
-        var serviceIds = new[] { "nutrition-app", "n8n-automation", "santiago-portfolio", "api-gateway", "demo-service" };
-
-        foreach (var id in serviceIds)
-        {
-            uptime24h += await Database.CalculateUptime24hAsync(id, ct);
-            uptime7d += await Database.CalculateUptime7dAsync(id, ct);
-        }
-
-        uptime24h = Math.Round(uptime24h / serviceIds.Length, 2);
-        uptime7d = Math.Round(uptime7d / serviceIds.Length, 2);
-
-        var labState = ctx.RequestServices.GetRequiredService<LabStateService>();
-
-        return new SummaryDto(
-            GlobalStatus: uptime24h >= 99.5 ? "healthy" : uptime24h >= 95 ? "degraded" : "critical",
-            GlobalLabel: uptime24h >= 99.5 ? "Sistemas Operativos" : uptime24h >= 95 ? "Degradado" : "Crítico",
-            Uptime24h: uptime24h,
-            Uptime7d: uptime7d,
-            CacheHitRatio: labState.HitRatioPercent,
-            SimulationActive: labState.IsFailureSimulated(),
-            TimestampUtc: DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
-        );
-    }, cancellationToken: ct);
+    var summary = await reader.GetSummaryAsync(ct);
 
     var currentETag = ComputeETag(summary);
 
@@ -264,82 +244,12 @@ app.MapGet("/api/v1/summary", async (HttpContext ctx, HybridCache cache, Cancell
 
     return Results.Ok(summary);
 })
-.RequireCors(app.Environment.IsDevelopment() ? "dev" : "strict")
-.RequireRateLimiting("lab-simulate"); // Using lab-simulate limiter for tighter control on summary too
+.RequireCors(app.Environment.IsDevelopment() ? "dev" : "strict"); // Alcanza con el límite global por IP
 
 // ─── Endpoint /api/v1/services ───
-app.MapGet("/api/v1/services", async (HttpContext ctx, HybridCache cache, CancellationToken ct) =>
+app.MapGet("/api/v1/services", async (HttpContext ctx, PulseReader reader, CancellationToken ct) =>
 {
-    var servicesResponse = await cache.GetOrCreateAsync("services", async _ =>
-    {
-        var serviceIds = new[] { "nutrition-app", "n8n-automation", "santiago-portfolio", "api-gateway", "demo-service" };
-        var services = new List<ServiceDto>();
-
-        foreach (var id in serviceIds)
-        {
-            var uptime24h = await Database.CalculateUptime24hAsync(id, ct);
-            var bars24h = await Database.GetBars24hAsync(id, ct);
-
-            // Determine latest status from DB
-            await using var conn = new Microsoft.Data.Sqlite.SqliteConnection(Database.GetConnectionString());
-            await conn.OpenAsync(ct);
-            var latest = await conn.QueryFirstOrDefaultAsync<dynamic>(
-                "SELECT status_label, internal_ok, public_ok FROM check_results WHERE service_id = @id ORDER BY checked_at_utc DESC LIMIT 1;",
-                new { id });
-
-            string internalStatus = "DOWN";
-            string publicStatus = "DOWN";
-
-            if (latest != null)
-            {
-                internalStatus = Convert.ToInt64(latest.internal_ok) == 1 ? "UP" : "DOWN";
-                publicStatus = Convert.ToInt64(latest.public_ok) == 1 ? "UP" : "DOWN";
-            }
-
-            var displayName = id switch
-            {
-                "nutrition-app" => "Nutrition App",
-                "n8n-automation" => "n8n Automation",
-                "santiago-portfolio" => "Santiago Portfolio",
-                "api-gateway" => "API Gateway",
-                "demo-service" => "Demo Service",
-                _ => id.Split('-').Select(w => char.ToUpper(w[0]) + w[1..]).Aggregate((a, b) => a + " " + b)
-            };
-
-            services.Add(new ServiceDto(
-                Id: id,
-                Name: displayName,
-                InternalStatus: internalStatus,
-                PublicStatus: publicStatus,
-                Uptime24h: uptime24h,
-                Bars24h: bars24h
-            ));
-        }
-
-        var labState = ctx.RequestServices.GetRequiredService<LabStateService>();
-        var (p50, p95) = await Database.GetLatencyPercentilesAsync(ct);
-
-        var lab = new LabDto(
-            LatencySeries: new List<LatencyPoint> { new(p50, p95) },
-            CurrentP50Ms: p50,
-            CurrentP95Ms: p95,
-            CacheAvailabilityPercent: 100.0, // HybridCache always available
-            HitRatioPercent: labState.HitRatioPercent,
-            StaleWhileRevalidateActive: labState.StaleWhileRevalidateActive,
-            CircuitBreakerState: labState.IsCircuitBreakerOpen ? "OPEN" : "CLOSED",
-            SimulationActive: labState.IsFailureSimulated(),
-            SimulationRemainingSeconds: labState.SimulateFailureUntil.HasValue
-                ? (int)(labState.SimulateFailureUntil.Value - DateTimeOffset.UtcNow).TotalSeconds
-                : 0
-        );
-
-        return new ServicesResponseDto(
-            CacheStatus: "HIT",
-            StaleWhileRevalidate: labState.StaleWhileRevalidateActive,
-            Services: services,
-            Lab: lab
-        );
-    }, cancellationToken: ct);
+    var servicesResponse = await reader.GetServicesAsync(ct);
 
     ctx.Response.Headers.CacheControl = "public, max-age=15, stale-while-revalidate=60";
     return Results.Ok(servicesResponse);
@@ -347,285 +257,35 @@ app.MapGet("/api/v1/services", async (HttpContext ctx, HybridCache cache, Cancel
 .RequireCors(app.Environment.IsDevelopment() ? "dev" : "strict");
 
 // ─── SSE Endpoint /api/v1/stream ───
-app.MapGet("/api/v1/stream", async (HttpContext ctx, HybridCache cache, CancellationToken ct) =>
+app.MapGet("/api/v1/stream", async (HttpContext ctx, PulseReader reader, CancellationToken ct) =>
 {
     ctx.Response.Headers.ContentType = "text/event-stream";
     ctx.Response.Headers.CacheControl = "no-cache";
     ctx.Response.Headers.Connection = "keep-alive";
 
-    var labState = ctx.RequestServices.GetRequiredService<LabStateService>();
-    var lastPush = DateTimeOffset.MinValue;
-
-    // Send initial event immediately
-    try
+    var jsonOptions = new System.Text.Json.JsonSerializerOptions
     {
-        var initialSummary = await cache.GetOrCreateAsync("summary", async _ =>
-        {
-            var uptime24h = 0.0;
-            var uptime7d = 0.0;
-            var serviceIds = new[] { "nutrition-app", "n8n-automation", "santiago-portfolio", "api-gateway", "demo-service" };
-
-            foreach (var id in serviceIds)
-            {
-                uptime24h += await Database.CalculateUptime24hAsync(id, ct);
-                uptime7d += await Database.CalculateUptime7dAsync(id, ct);
-            }
-
-            uptime24h = Math.Round(uptime24h / serviceIds.Length, 2);
-            uptime7d = Math.Round(uptime7d / serviceIds.Length, 2);
-
-            return new SummaryDto(
-                GlobalStatus: uptime24h >= 99.5 ? "healthy" : uptime24h >= 95 ? "degraded" : "critical",
-                GlobalLabel: uptime24h >= 99.5 ? "Sistemas Operativos" : uptime24h >= 95 ? "Degradado" : "Crítico",
-                Uptime24h: uptime24h,
-                Uptime7d: uptime7d,
-                CacheHitRatio: labState.HitRatioPercent,
-                SimulationActive: labState.IsFailureSimulated(),
-                TimestampUtc: DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
-            );
-        }, cancellationToken: ct);
-
-        var initialServices = await cache.GetOrCreateAsync("services", async _ =>
-        {
-            var serviceIds = new[] { "nutrition-app", "n8n-automation", "santiago-portfolio", "api-gateway", "demo-service" };
-            var services = new List<ServiceDto>();
-
-            foreach (var id in serviceIds)
-            {
-                var uptime24h = await Database.CalculateUptime24hAsync(id, ct);
-                var bars24h = await Database.GetBars24hAsync(id, ct);
-
-                await using var conn = new Microsoft.Data.Sqlite.SqliteConnection(Database.GetConnectionString());
-                await conn.OpenAsync(ct);
-                var latest = await conn.QueryFirstOrDefaultAsync<dynamic>(
-                    "SELECT status_label, internal_ok, public_ok FROM check_results WHERE service_id = @id ORDER BY checked_at_utc DESC LIMIT 1;",
-                    new { id });
-
-                string internalStatus = "DOWN";
-                string publicStatus = "DOWN";
-
-                if (latest != null)
-                {
-                    internalStatus = Convert.ToInt64(latest.internal_ok) == 1 ? "UP" : "DOWN";
-                    publicStatus = Convert.ToInt64(latest.public_ok) == 1 ? "UP" : "DOWN";
-                }
-
-                var displayName = id switch
-                {
-                    "nutrition-app" => "Nutrition App",
-                    "n8n-automation" => "n8n Automation",
-                    "santiago-portfolio" => "Santiago Portfolio",
-                    "api-gateway" => "API Gateway",
-                    "demo-service" => "Demo Service",
-                    _ => id.Split('-').Select(w => char.ToUpper(w[0]) + w[1..]).Aggregate((a, b) => a + " " + b)
-                };
-
-                services.Add(new ServiceDto(
-                    Id: id,
-                    Name: displayName,
-                    InternalStatus: internalStatus,
-                    PublicStatus: publicStatus,
-                    Uptime24h: uptime24h,
-                    Bars24h: bars24h
-                ));
-            }
-
-            var (p50, p95) = await Database.GetLatencyPercentilesAsync(ct);
-
-            return new ServicesResponseDto(
-                CacheStatus: "HIT",
-                StaleWhileRevalidate: labState.StaleWhileRevalidateActive,
-                Services: services,
-                Lab: new LabDto(
-                    LatencySeries: new List<LatencyPoint> { new(p50, p95) },
-                    CurrentP50Ms: p50,
-                    CurrentP95Ms: p95,
-                    CacheAvailabilityPercent: 100.0,
-                    HitRatioPercent: labState.HitRatioPercent,
-                    StaleWhileRevalidateActive: labState.StaleWhileRevalidateActive,
-                    CircuitBreakerState: labState.IsCircuitBreakerOpen ? "OPEN" : "CLOSED",
-                    SimulationActive: labState.IsFailureSimulated(),
-                    SimulationRemainingSeconds: labState.SimulateFailureUntil.HasValue
-                        ? (int)(labState.SimulateFailureUntil.Value - DateTimeOffset.UtcNow).TotalSeconds
-                        : 0
-                )
-            );
-        }, cancellationToken: ct);
-
-        var (ip50, ip95) = await Database.GetLatencyPercentilesAsync(ct);
-        var initialLab = new LabDto(
-            LatencySeries: new List<LatencyPoint> { new(ip50, ip95) },
-            CurrentP50Ms: ip50,
-            CurrentP95Ms: ip95,
-            CacheAvailabilityPercent: 100.0,
-            HitRatioPercent: labState.HitRatioPercent,
-            StaleWhileRevalidateActive: labState.StaleWhileRevalidateActive,
-            CircuitBreakerState: labState.IsCircuitBreakerOpen ? "OPEN" : "CLOSED",
-            SimulationActive: labState.IsFailureSimulated(),
-            SimulationRemainingSeconds: labState.SimulateFailureUntil.HasValue
-                ? (int)(labState.SimulateFailureUntil.Value - DateTimeOffset.UtcNow).TotalSeconds
-                : 0
-        );
-
-        var initialPulse = new PulseEvent(initialSummary, initialServices, initialLab);
-        var initialJson = System.Text.Json.JsonSerializer.Serialize(initialPulse, new System.Text.Json.JsonSerializerOptions
-        {
-            PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase
-        });
-
-        await ctx.Response.WriteAsync($"event: pulse\ndata: {initialJson}\n\n", ct);
-        await ctx.Response.Body.FlushAsync(ct);
-    }
-    catch (Exception ex)
-    {
-        Console.WriteLine($"SSE initial event error: {ex.Message}");
-    }
+        PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase
+    };
 
     try
     {
+        // El primer evento sale enseguida; después, uno cada 3 s
         while (!ct.IsCancellationRequested)
         {
+            var summary = await reader.GetSummaryAsync(ct);
+            var services = await reader.GetServicesAsync(ct);
+            var json = System.Text.Json.JsonSerializer.Serialize(new PulseEvent(summary, services, services.Lab), jsonOptions);
+
+            await ctx.Response.WriteAsync($"event: pulse\ndata: {json}\n\n", ct);
+            await ctx.Response.Body.FlushAsync(ct);
             await Task.Delay(3000, ct);
-
-            var summary = await cache.GetOrCreateAsync("summary", async _ =>
-            {
-                var uptime24h = 0.0;
-                var uptime7d = 0.0;
-                var serviceIds = new[] { "nutrition-app", "n8n-automation", "santiago-portfolio", "api-gateway", "demo-service" };
-
-                foreach (var id in serviceIds)
-                {
-                    uptime24h += await Database.CalculateUptime24hAsync(id, ct);
-                    uptime7d += await Database.CalculateUptime7dAsync(id, ct);
-                }
-
-                uptime24h = Math.Round(uptime24h / serviceIds.Length, 2);
-                uptime7d = Math.Round(uptime7d / serviceIds.Length, 2);
-
-                return new SummaryDto(
-                    GlobalStatus: uptime24h >= 99.5 ? "healthy" : uptime24h >= 95 ? "degraded" : "critical",
-                    GlobalLabel: uptime24h >= 99.5 ? "Sistemas Operativos" : uptime24h >= 95 ? "Degradado" : "Crítico",
-                    Uptime24h: uptime24h,
-                    Uptime7d: uptime7d,
-                    CacheHitRatio: labState.HitRatioPercent,
-                    SimulationActive: labState.IsFailureSimulated(),
-                    TimestampUtc: DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
-                );
-            }, cancellationToken: ct);
-
-            var servicesResponse = await cache.GetOrCreateAsync("services", async _ =>
-            {
-                var serviceIds = new[] { "nutrition-app", "n8n-automation", "santiago-portfolio", "api-gateway", "demo-service" };
-                var services = new List<ServiceDto>();
-
-                foreach (var id in serviceIds)
-                {
-                    var uptime24h = await Database.CalculateUptime24hAsync(id, ct);
-                    var bars24h = await Database.GetBars24hAsync(id, ct);
-
-                    await using var conn = new Microsoft.Data.Sqlite.SqliteConnection(Database.GetConnectionString());
-                    await conn.OpenAsync(ct);
-                    var latest = await conn.QueryFirstOrDefaultAsync<dynamic>(
-                        "SELECT status_label, internal_ok, public_ok FROM check_results WHERE service_id = @id ORDER BY checked_at_utc DESC LIMIT 1;",
-                        new { id });
-
-                    string internalStatus = "DOWN";
-                    string publicStatus = "DOWN";
-
-                    if (latest != null)
-                    {
-                        internalStatus = Convert.ToInt64(latest.internal_ok) == 1 ? "UP" : "DOWN";
-                        publicStatus = Convert.ToInt64(latest.public_ok) == 1 ? "UP" : "DOWN";
-                    }
-
-                    var displayName = id switch
-                    {
-                        "nutrition-app" => "Nutrition App",
-                        "n8n-automation" => "n8n Automation",
-                        "santiago-portfolio" => "Santiago Portfolio",
-                        "api-gateway" => "API Gateway",
-                        "demo-service" => "Demo Service",
-                        _ => id.Split('-').Select(w => char.ToUpper(w[0]) + w[1..]).Aggregate((a, b) => a + " " + b)
-                    };
-
-                    services.Add(new ServiceDto(
-                        Id: id,
-                        Name: displayName,
-                        InternalStatus: internalStatus,
-                        PublicStatus: publicStatus,
-                        Uptime24h: uptime24h,
-                        Bars24h: bars24h
-                    ));
-                }
-
-                var (p50, p95) = await Database.GetLatencyPercentilesAsync(ct);
-
-                return new ServicesResponseDto(
-                    CacheStatus: "HIT",
-                    StaleWhileRevalidate: labState.StaleWhileRevalidateActive,
-                    Services: services,
-                    Lab: new LabDto(
-                        LatencySeries: new List<LatencyPoint> { new(p50, p95) },
-                        CurrentP50Ms: p50,
-                        CurrentP95Ms: p95,
-                        CacheAvailabilityPercent: 100.0,
-                        HitRatioPercent: labState.HitRatioPercent,
-                        StaleWhileRevalidateActive: labState.StaleWhileRevalidateActive,
-                        CircuitBreakerState: labState.IsCircuitBreakerOpen ? "OPEN" : "CLOSED",
-                        SimulationActive: labState.IsFailureSimulated(),
-                        SimulationRemainingSeconds: labState.SimulateFailureUntil.HasValue
-                            ? (int)(labState.SimulateFailureUntil.Value - DateTimeOffset.UtcNow).TotalSeconds
-                            : 0
-                    )
-                );
-            }, cancellationToken: ct);
-
-            var (sp50, sp95) = await Database.GetLatencyPercentilesAsync(ct);
-            var lab = new LabDto(
-                LatencySeries: new List<LatencyPoint> { new(sp50, sp95) },
-                CurrentP50Ms: sp50,
-                CurrentP95Ms: sp95,
-                CacheAvailabilityPercent: 100.0,
-                HitRatioPercent: labState.HitRatioPercent,
-                StaleWhileRevalidateActive: labState.StaleWhileRevalidateActive,
-                CircuitBreakerState: labState.IsCircuitBreakerOpen ? "OPEN" : "CLOSED",
-                SimulationActive: labState.IsFailureSimulated(),
-                SimulationRemainingSeconds: labState.SimulateFailureUntil.HasValue
-                    ? (int)(labState.SimulateFailureUntil.Value - DateTimeOffset.UtcNow).TotalSeconds
-                    : 0
-            );
-
-            var pulseEvent = new PulseEvent(summary, servicesResponse, lab);
-
-            var json = System.Text.Json.JsonSerializer.Serialize(pulseEvent, new System.Text.Json.JsonSerializerOptions
-            {
-                PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase
-            });
-
-            try
-            {
-                await ctx.Response.WriteAsync($"event: pulse\ndata: {json}\n\n", ct);
-                await ctx.Response.Body.FlushAsync(ct);
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"SSE write error: {ex.Message}");
-                break;
-            }
-
-            // Push inmediato si cambió simulación
-            if (lab.SimulationActive && lastPush != DateTimeOffset.MinValue)
-            {
-                var diff = DateTimeOffset.UtcNow - lastPush;
-                if (diff.TotalSeconds < 3) continue;
-            }
-            lastPush = DateTimeOffset.UtcNow;
         }
     }
     catch (OperationCanceledException) { }
     catch (Exception ex)
     {
-        Console.WriteLine($"SSE loop error: {ex.Message}");
+        app.Logger.LogError(ex, "Error en el stream SSE");
     }
 })
 .RequireCors(app.Environment.IsDevelopment() ? "dev" : "strict")

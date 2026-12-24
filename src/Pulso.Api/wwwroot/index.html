@@ -475,7 +475,7 @@
 
     .uptime-bar--dimmed {
       opacity: 0.35;
-      background: var(--status-green);
+      background: var(--text-muted);
     }
 
     .uptime-labels {
@@ -1231,21 +1231,21 @@
 
       <div class="header__global-status" id="globalStatus" role="status" aria-live="polite">
         <span class="header__global-status-icon" aria-hidden="true"></span>
-        <span class="header__global-status-text" id="globalStatusText">Sistemas Operativos</span>
+        <span class="header__global-status-text" id="globalStatusText">Consultando…</span>
       </div>
 
       <div class="header__kpis" role="region" aria-label="Indicadores clave">
         <div class="kpi">
           <span class="kpi__label">Uptime 24h</span>
-          <span class="kpi__value tabular-nums" id="kpiUptime24h">99.98%</span>
+          <span class="kpi__value tabular-nums" id="kpiUptime24h">—</span>
         </div>
         <div class="kpi">
           <span class="kpi__label">Uptime 7d</span>
-          <span class="kpi__value tabular-nums" id="kpiUptime7d">99.95%</span>
+          <span class="kpi__value tabular-nums" id="kpiUptime7d">—</span>
         </div>
         <div class="kpi">
           <span class="kpi__label">Caché Hit Ratio</span>
-          <span class="kpi__value tabular-nums" id="kpiHitRatio">94.2%</span>
+          <span class="kpi__value tabular-nums" id="kpiHitRatio">—</span>
         </div>
       </div>
     </header>
@@ -1283,11 +1283,11 @@
               <div class="latency-chart__legend">
                 <span class="latency-chart__legend-item">
                   <span class="latency-chart__legend-color latency-chart__legend-color--p50" aria-hidden="true"></span>
-                  <span>— p50 (<span id="legendP50" class="tabular-nums">12</span>ms)</span>
+                  <span>— p50 (<span id="legendP50" class="tabular-nums">—</span>ms)</span>
                 </span>
                 <span class="latency-chart__legend-item">
                   <span class="latency-chart__legend-color latency-chart__legend-color--p95" aria-hidden="true"></span>
-                  <span>— p95 (<span id="legendP95" class="tabular-nums">45</span>ms)</span>
+                  <span>— p95 (<span id="legendP95" class="tabular-nums">—</span>ms)</span>
                 </span>
               </div>
               <svg class="latency-chart__svg" id="latencyChart" viewBox="0 0 420 120" width="100%" height="120" preserveAspectRatio="none" aria-hidden="true"></svg>
@@ -1317,9 +1317,9 @@
                   <div class="cache-gauge__hit-ratio">
                     <span class="cache-gauge__hit-ratio-label">Hit Ratio</span>
                     <div class="cache-gauge__hit-ratio-bar">
-                      <div class="cache-gauge__hit-ratio-fill" id="hitRatioFill" style="width: 94.2%;"></div>
+                      <div class="cache-gauge__hit-ratio-fill" id="hitRatioFill" style="width: 0;"></div>
                     </div>
-                    <span class="cache-gauge__hit-ratio-value tabular-nums" id="hitRatioValue">94.2%</span>
+                    <span class="cache-gauge__hit-ratio-value tabular-nums" id="hitRatioValue">—</span>
                   </div>
                   <span class="cache-gauge__stale-badge" id="staleBadge">Stale-While-Revalidate activo</span>
                 </div>
@@ -1511,14 +1511,9 @@
       els.consoleContent.scrollTop = 0;
     }
 
-    function formatUptime(val) {
-      return val.toFixed(2) + '%';
-    }
-
-    function getStatusBadgeClass(internal, publicStatus) {
-      if (internal && publicStatus === 'UP') return 'status-badge--online';
-      if (internal && publicStatus === 'FALLO DE TÚNEL') return 'status-badge--tunnel';
-      return 'status-badge--disconnected';
+    // Sin dato se muestra una raya: nunca un número de relleno
+    function formatPercent(val, decimales) {
+      return typeof val === 'number' ? val.toFixed(decimales) + '%' : '—';
     }
 
     function getPublicBadgeClass(publicStatus) {
@@ -1658,7 +1653,7 @@
         }
 
         // Compute badge classes AFTER overrides
-        const internalBadgeClass = getStatusBadgeClass(internalStatus === 'UP', publicStatus);
+        const internalBadgeClass = getPublicBadgeClass(internalStatus); // cada vía muestra su propio estado
         const publicBadgeClass = getPublicBadgeClass(publicStatus);
 
         // Build uptime bars
@@ -1667,7 +1662,7 @@
           if (bar === 'warn') barClass += ' uptime-bar--warn';
           else if (bar === 'down') barClass += ' uptime-bar--down';
           else if (bar === 'dimmed') barClass += ' uptime-bar--dimmed';
-          return `<div class="${barClass}" style="flex: 1; height: 18px; border-radius: 2px;" title="${i}h: ${bar}"></div>`;
+          return `<div class="${barClass}" style="flex: 1; height: 18px; border-radius: 2px;" title="${i === 23 ? 'Última hora' : `Hace ${23 - i} h`}: ${{ ok: 'sin fallas', warn: 'fallas parciales', down: 'caído' }[bar] || 'sin datos'}"></div>`;
         }).join('');
 
         return `
@@ -1677,7 +1672,7 @@
             <td><span class="status-badge ${publicBadgeClass}">${publicStatus}</span></td>
             <td>
               <div class="uptime-bars" role="img" aria-label="Uptime últimas 24 horas">${bars}</div>
-              <div class="uptime-labels"><span>0h</span><span>12h</span><span>24h</span></div>
+              <div class="uptime-labels"><span>−24 h</span><span>−12 h</span><span>ahora</span></div>
             </td>
           </tr>
         `;
@@ -1685,26 +1680,25 @@
     }
 
     function renderSummary() {
-      els.kpiUptime24h.textContent = formatUptime(state.summary.uptime24h || 99.98);
-      els.kpiUptime7d.textContent = formatUptime(state.summary.uptime7d || 99.95);
-      els.kpiHitRatio.textContent = (state.summary.cacheHitRatio || 94.2).toFixed(1) + '%';
+      els.kpiUptime24h.textContent = formatPercent(state.summary.uptime24h, 2);
+      els.kpiUptime7d.textContent = formatPercent(state.summary.uptime7d, 2);
 
-      const isDegraded = state.summary.simulationActive === true;
+      const isSimulating = state.summary.simulationActive === true;
+      const isDegraded = isSimulating || state.summary.globalStatus !== 'healthy';
       els.globalStatus.classList.toggle('header__global-status--degraded', isDegraded);
-      els.globalStatusText.textContent = isDegraded ? 'Degradación Parcial (Lab Activo)' : 'Sistemas Operativos';
+      els.globalStatusText.textContent = isSimulating ? 'Degradación Parcial (Lab Activo)' : state.summary.globalLabel;
     }
 
     function renderLab() {
       const lab = state.lab || {};
-      els.legendP50.textContent = lab.currentP50Ms || 12;
-      els.legendP95.textContent = lab.currentP95Ms || 45;
+      els.legendP50.textContent = lab.currentP50Ms || '—';
+      els.legendP95.textContent = lab.currentP95Ms || '—';
 
-      const cacheAvail = lab.cacheAvailabilityPercent || 100;
+      const cacheAvail = lab.cacheAvailabilityPercent ?? 0;
       updateGauge(cacheAvail);
 
-      const hitRatio = lab.hitRatioPercent || 94.2;
-      els.hitRatioFill.style.width = hitRatio + '%';
-      els.hitRatioValue.textContent = hitRatio.toFixed(1) + '%';
+      els.hitRatioFill.style.width = (lab.hitRatioPercent ?? 0) + '%';
+      els.hitRatioValue.textContent = els.kpiHitRatio.textContent = formatPercent(lab.hitRatioPercent, 1);
 
       const staleActive = lab.staleWhileRevalidateActive === true;
       const cbOpen = lab.circuitBreakerState === 'OPEN';
